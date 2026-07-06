@@ -342,6 +342,12 @@ export class SharedFolder extends HasProvider {
 		this.ensureFileMetadata(syncTFiles);
 
 		syncTFiles.forEach((tfile) => {
+			// A file left on disk at a tombstoned path is a not-yet-cleaned-up
+			// remote deletion — never re-upload it (cleanupExtraLocalFiles trashes
+			// it right after this in the constructor's sync pass).
+			if (this.isTombstonedLeftover(tfile)) {
+				return;
+			}
 			const vpath = this.getVirtualPath(tfile.path);
 			const upload = newPaths.contains(vpath);
 
@@ -983,6 +989,11 @@ export class SharedFolder extends HasProvider {
 
 		const promiseFn = async (): Promise<void> => {
 			try {
+				// Destroy any live docs whose guid was tombstoned (e.g. a peer
+				// deleted a note this client has open) before reconciling the tree,
+				// so a stale save can't re-insert it.
+				this.reconcileTombstones();
+
 				const ops: Operation[] = [];
 				const diffLog: string[] = [];
 
@@ -1072,8 +1083,8 @@ export class SharedFolder extends HasProvider {
 	}
 
 	flush(doc: IFile, content: string): Promise<void> {
-		if (this.isPendingDelete(doc.path)) {
-			this.log("skipping flush for pending delete", doc.path);
+		if (this.isPendingDelete(doc.path) || this.syncStore.isTombstoned(doc.guid)) {
+			this.log("skipping flush for pending/tombstoned delete", doc.path);
 			return Promise.resolve();
 		}
 		const vaultPath = join(this.path, doc.path);
@@ -1234,6 +1245,11 @@ export class SharedFolder extends HasProvider {
 	}
 
 	getFile(tfile: TAbstractFile, update = true): IFile | null {
+		// A leftover of a remote deletion must not be re-materialized as a doc;
+		// cleanupExtraLocalFiles will trash it.
+		if (this.isTombstonedLeftover(tfile)) {
+			return null;
+		}
 		const vpath = this.getVirtualPath(tfile.path);
 		const guid = this.syncStore.get(vpath);
 
@@ -1287,6 +1303,10 @@ export class SharedFolder extends HasProvider {
 				const vpath = this.getVirtualPath(file.path);
 				if (this.isPendingDelete(vpath)) {
 					this.log("skipping place hold for pending delete", vpath);
+					return;
+				}
+				if (this.isTombstonedLeftover(file)) {
+					this.log("skipping place hold for tombstoned leftover", vpath);
 					return;
 				}
 				if (!this.syncStore.has(vpath)) {
@@ -1724,6 +1744,62 @@ export class SharedFolder extends HasProvider {
 		throw new Error("unexpectedly unable to upload");
 	}
 
+	/**
+	 * A file present on disk whose path carries an active tombstone is a leftover
+	 * of a deletion that propagated from another client but hasn't been cleaned up
+	 * locally yet. It must NOT be (re)uploaded. A file modified AFTER the deletion
+	 * timestamp is instead a genuine recreation: clear the tombstone and let it
+	 * sync as a brand-new document.
+	 */
+	private isTombstonedLeftover(file: TAbstractFile): boolean {
+		let vpath: string;
+		try {
+			vpath = this.getVirtualPath(file.path);
+		} catch {
+			return false;
+		}
+		const ts = this.syncStore.pathTombstone(vpath);
+		if (!ts) {
+			return false;
+		}
+		const mtime = file instanceof TFile ? file.stat.mtime : 0;
+		if (mtime > ts.deletedAt) {
+			// Recreated after the deletion → allow it back in under a fresh guid.
+			this.syncStore.clearTombstone(ts.id);
+			return false;
+		}
+		return true;
+	}
+
+	/**
+	 * Tear down any live Document/Canvas whose guid has been tombstoned (locally
+	 * or by a remote peer). Mirrors deleteFile's teardown so an open editor or a
+	 * reconnecting client cannot re-flush a deleted note back into existence.
+	 * Idempotent: only acts on docs still tracked locally.
+	 */
+	private reconcileTombstones() {
+		const tombstoned = this.syncStore.tombstonedGuids();
+		if (tombstoned.size === 0) {
+			return;
+		}
+		for (const guid of tombstoned) {
+			const doc = this.files.get(guid);
+			if (!doc) {
+				continue;
+			}
+			this.log("tearing down tombstoned doc", doc.path, guid);
+			if (isDocument(doc)) {
+				doc.requestSave.cancel();
+				doc._tfile = null;
+			}
+			void doc.cleanup();
+			doc.disconnect();
+			doc.destroy();
+			this.fset.delete(doc);
+			this.files.delete(guid);
+		}
+	}
+
 	markPendingDelete(vpath: string) {
 		this.pendingDeletes.add(vpath);
 		this.log("marked pending delete", vpath);
@@ -1743,7 +1819,11 @@ export class SharedFolder extends HasProvider {
 		if (guid) {
 			const doc = this.files.get(guid);
 			this.ydoc.transact(() => {
-				this.syncStore.delete(vpath);
+				// Write a durable, replicated tombstone instead of a bare key
+				// removal. Removal alone can be undone by any peer that still has
+				// the doc alive (open editor) or in IndexedDB (offline reconnect);
+				// the tombstone makes the deletion stick everywhere.
+				this.syncStore.tombstone(vpath, guid);
 				if (doc) {
 					void doc.cleanup();
 					this.fset.delete(doc);

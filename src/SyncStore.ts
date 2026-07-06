@@ -16,9 +16,25 @@ import {
 } from "./SyncTypes";
 import type { SyncSettingsManager } from "./SyncSettings";
 
+/**
+ * Durable, replicated deletion marker. Persisted in the folder Y.Doc and keyed
+ * by document guid, so it survives reconnects (IndexedDB) and reaches every
+ * peer. A plain key removal from `filemeta_v0`/`docs` can be undone by any
+ * client whose local state still references the path (an open editor re-flush,
+ * or a legacy auto-populate on reconnect) because the re-insert is a newer Yjs
+ * op that wins under last-write-wins. A tombstone is a positive entry that all
+ * re-insertion paths honor, so the guid can never be resurrected.
+ */
+export interface Tombstone {
+	id: string;
+	path: string;
+	deletedAt: number;
+}
+
 export class SyncStore extends Observable<SyncStore> {
 	private legacyIds: Y.Map<string>; // Maps file paths to Document guids
 	private meta: Y.Map<Meta>;
+	private tombstones: Y.Map<Tombstone>; // Maps deleted guids to a durable marker
 	overlay: Map<string, Meta>;
 	deleteSet: Set<string>;
 	typeRegistry: TypeRegistry;
@@ -33,6 +49,7 @@ export class SyncStore extends Observable<SyncStore> {
 		super();
 		this.legacyIds = this.ydoc.getMap("docs");
 		this.meta = this.ydoc.getMap("filemeta_v0");
+		this.tombstones = this.ydoc.getMap("tombstones_v0");
 		this.overlay = new Map();
 		this.renames = new Map();
 		this.deleteSet = new Set();
@@ -137,12 +154,12 @@ export class SyncStore extends Observable<SyncStore> {
 	forEach(callbackFn: (meta: Meta, path: string) => void) {
 		//this.migrateUp();
 		this.meta.forEach((meta, path) => {
-			if (!this.deleteSet.has(path)) {
+			if (!this.deleteSet.has(path) && !this.tombstones.has(meta.id)) {
 				callbackFn(meta, path);
 			}
 		});
 		this.overlay.forEach((meta, path) => {
-			if (!this.deleteSet.has(path)) {
+			if (!this.deleteSet.has(path) && !this.tombstones.has(meta.id)) {
 				callbackFn(meta, path);
 			}
 		});
@@ -153,6 +170,15 @@ export class SyncStore extends Observable<SyncStore> {
 			path = this.renames.get(path)!;
 		}
 		if (this.deleteSet.has(path)) {
+			return false;
+		}
+		// A path whose only reference is a tombstoned guid does not "exist".
+		const metaEntry = this.meta.get(path);
+		if (metaEntry && this.tombstones.has(metaEntry.id)) {
+			return false;
+		}
+		const legacyGuid = this.legacyIds.get(path);
+		if (legacyGuid && this.tombstones.has(legacyGuid)) {
 			return false;
 		}
 		return (
@@ -189,6 +215,10 @@ export class SyncStore extends Observable<SyncStore> {
 
 	set(vpath: string, meta: Meta) {
 		this.assertVPath(vpath);
+		if (this.tombstones.has(meta.id)) {
+			this.log("refusing to resurrect tombstoned doc", vpath, meta.id);
+			return;
+		}
 		if (isDocumentMeta(meta) && this.legacyIds.get(vpath) !== meta.id) {
 			this.legacyIds.set(vpath, meta.id);
 		}
@@ -300,13 +330,24 @@ export class SyncStore extends Observable<SyncStore> {
 			this.migrateUp();
 			this.notifyListeners();
 		};
+		// A tombstone (local or arriving from a peer) must drive reconciliation so
+		// the owning SharedFolder tears down any live doc and trashes the local
+		// file. Locally-originated deletes are already torn down by deleteFile, so
+		// re-running is a harmless no-op there.
+		const tombstoneListener = () => {
+			this.notifyListeners();
+		};
 		this.legacyIds.observe(legacyListener);
 		this.meta.observe(syncFileObserver);
+		this.tombstones.observe(tombstoneListener);
 		this.unsubscribes.push(() => {
 			this.legacyIds.unobserve(legacyListener);
 		});
 		this.unsubscribes.push(() => {
 			this.meta.unobserve(syncFileObserver);
+		});
+		this.unsubscribes.push(() => {
+			this.tombstones.unobserve(tombstoneListener);
 		});
 		this.unsubscribes.push(
 			this.typeRegistry.subscribe(() => {
@@ -349,12 +390,21 @@ export class SyncStore extends Observable<SyncStore> {
 
 		if (!meta && this.legacyIds.has(vpath)) {
 			const guid = this.legacyIds.get(vpath)!;
+			// Never re-materialize a tombstoned doc from a stale legacy entry.
+			if (this.tombstones.has(guid)) {
+				return undefined;
+			}
 			const newMeta = makeDocumentMeta(guid);
 			this.overlay.set(vpath, newMeta);
 			return newMeta;
 		}
 
 		if (!meta) {
+			return undefined;
+		}
+
+		// Treat a tombstoned doc as absent (do not auto-populate legacy below).
+		if (this.tombstones.has(meta.id)) {
 			return undefined;
 		}
 
@@ -373,6 +423,50 @@ export class SyncStore extends Observable<SyncStore> {
 		this.legacyIds.delete(vpath);
 		this.pendingUpload.delete(vpath);
 		return this.meta.delete(vpath);
+	}
+
+	/**
+	 * Durably delete a document: remove every live reference AND record a
+	 * replicated tombstone keyed by guid. Must run inside a ydoc transaction
+	 * (deleteFile already wraps it) so the removal and the marker replicate
+	 * atomically.
+	 */
+	tombstone(vpath: string, guid: string) {
+		this.assertVPath(vpath);
+		this.delete(vpath);
+		this.overlay.delete(vpath);
+		this.deleteSet.delete(vpath);
+		this.tombstones.set(guid, {
+			id: guid,
+			path: vpath,
+			deletedAt: Date.now(),
+		});
+	}
+
+	isTombstoned(guid: string | undefined): boolean {
+		return !!guid && this.tombstones.has(guid);
+	}
+
+	clearTombstone(guid: string) {
+		if (this.tombstones.has(guid)) {
+			this.log("clearing tombstone", guid);
+			this.tombstones.delete(guid);
+		}
+	}
+
+	/** Newest tombstone recorded for a virtual path, if any. */
+	pathTombstone(vpath: string): Tombstone | undefined {
+		let latest: Tombstone | undefined;
+		this.tombstones.forEach((ts) => {
+			if (ts.path === vpath && (!latest || ts.deletedAt > latest.deletedAt)) {
+				latest = ts;
+			}
+		});
+		return latest;
+	}
+
+	tombstonedGuids(): Set<string> {
+		return new Set(this.tombstones.keys());
 	}
 
 	public get remoteIds(): Set<string> {
@@ -499,6 +593,10 @@ export class SyncStore extends Observable<SyncStore> {
 			this.warn(`migrateFile: skipping invalid vpath "${vpath}"`);
 			return;
 		}
+		// Never migrate a tombstoned guid back into the meta map.
+		if (this.tombstones.has(guid)) {
+			return;
+		}
 		if (this.meta.get(vpath)?.id === guid) {
 			return;
 		}
@@ -544,5 +642,6 @@ export class SyncStore extends Observable<SyncStore> {
 		this.renames.clear();
 		this.legacyIds = null as unknown as Y.Map<string>;
 		this.meta = null as unknown as Y.Map<Meta>;
+		this.tombstones = null as unknown as Y.Map<Tombstone>;
 	}
 }
