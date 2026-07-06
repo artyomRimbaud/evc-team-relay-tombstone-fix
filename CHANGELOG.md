@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.35-tombstone
+- Fix: deleting a note now sticks across all clients. Deletions previously left no durable marker in the shared-folder document, so a peer with the note open, or one reconnecting from offline, could re-insert it (last-write-wins) — resurrecting deleted notes and reverting edits.
+- Add a durable, replicated deletion tombstone (`tombstones_v0`) in the folder Y.Doc, honored by every re-insertion and reconciliation path (`set`/`getMeta`/`migrateFile`/`forEach`/`has`), plus a remote-deletion observer that tears down live docs on every client.
+- Recreating a note with a previously-deleted name still works: a file modified after the deletion clears its tombstone and syncs as a new document.
+- Based on 1.1.34.
+
 ## 1.1.34
 - Community review: removed unnecessary type assertions and switched `document` → `activeDocument` for popout-window compatibility (auto-fixed via eslint-plugin-obsidianmd typed lint)
 - `SharedFolder`: bound the debounced `notifyListeners` to fix the unbound-method warning

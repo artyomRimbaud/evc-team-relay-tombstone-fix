@@ -24,8 +24,7 @@ vaults/
 
 # IDE & Tools (not for OSS)
 .cursor/
-.claude/
-CLAUDE.md
 
 # Internal documentation (not for OSS)
 dev-docs/
+INSTALAR.md
